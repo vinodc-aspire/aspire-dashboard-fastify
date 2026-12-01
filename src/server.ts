@@ -30,7 +30,7 @@ export async function buildServer() {
   const app = fastify({
     pluginTimeout: 60000,
     // nginx on the same box proxies to us; trust its X-Forwarded-For only.
-    trustProxy: "127.0.0.1",
+    trustProxy: "loopback",
     logger: {
       transport: {
         target: "pino-pretty",
