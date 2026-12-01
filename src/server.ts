@@ -3,6 +3,10 @@ import cors from "@fastify/cors";
 import { TypeBoxTypeProvider } from "@fastify/type-provider-typebox";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import drizzlePlugin from "./plugins/drizzle";
+import rateLimit from "@fastify/rate-limit";
+import authPlugin from "./plugins/auth";
+import { authRoutes } from "./routes/auth.routes";
+import { activityRoutes } from "./routes/activity.routes";
 import { healthRoutes } from "./routes/health.routes";
 import { dashboardRoutes } from "./routes/dashboard.routes";
 import { usersRoutes } from "./routes/users.routes";
@@ -25,6 +29,8 @@ declare module "fastify" {
 export async function buildServer() {
   const app = fastify({
     pluginTimeout: 60000,
+    // nginx on the same box proxies to us; trust its X-Forwarded-For only.
+    trustProxy: "127.0.0.1",
     logger: {
       transport: {
         target: "pino-pretty",
@@ -52,7 +58,13 @@ export async function buildServer() {
     },
   });
 
+  // Only routes that opt in (login) are rate limited; preHandler so the body is parsed.
+  await app.register(rateLimit, { global: false, hook: "preHandler" });
+  await app.register(authPlugin);
+
   app.register(healthRoutes);
+  app.register(authRoutes, { prefix: "/api" });
+  app.register(activityRoutes, { prefix: "/api" });
 
   app.register(dashboardRoutes, { prefix: "/api" });
   app.register(usersRoutes, { prefix: "/api" });

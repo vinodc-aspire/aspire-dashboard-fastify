@@ -9,6 +9,8 @@
   },
   "dependencies": {
     "@fastify/cors": "^10.0.0",
+    "@fastify/jwt": "^9.1.0",
+    "@fastify/rate-limit": "^10.3.0",
     "@fastify/type-provider-typebox": "^5.0.0",
     "@sinclair/typebox": "^0.34.0",
     "bcryptjs": "^3.0.3",
