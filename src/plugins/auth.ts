@@ -1,31 +1,31 @@
 import fp from 'fastify-plugin'
 import jwt from '@fastify/jwt'
 import { FastifyReply, FastifyRequest } from 'fastify'
+import { DashboardRole, DashboardUser, findUserById, ROLES } from '../services/dashboardUsers.service'
 
 /**
- * Dashboard login accounts.
+ * Dashboard login.
  *
- * Accounts live in the DASHBOARD_USERS env var as a JSON array:
- *   [{"email":"tech@aspirelearning.app","hash":"<bcrypt>","role":"owner"}, ...]
- * role "owner"  = full access + Login Activity tracker
+ * Accounts live in the dashboard.users table and are managed from the
+ * owner-only "Dashboard Users" page.
+ * role "owner"  = full access + Login Activity + Dashboard Users
  * role "admin"  = full access
  * role "viewer" = read-only (GET only), no Test Accounts endpoints
  *
  * Every /api/* route requires a valid Bearer token except POST /api/auth/login.
+ * Each request re-reads the user, so a disabled account, a role change or a
+ * password reset (token_version bump) takes effect on the very next request.
  */
 
-export const ROLES = ['owner', 'admin', 'viewer'] as const
-export type DashboardRole = (typeof ROLES)[number]
-
-export interface DashboardAccount {
-  email: string
-  hash: string
-  role: DashboardRole
-}
+export { ROLES }
+export type { DashboardRole }
 
 export interface DashboardTokenPayload {
+  sub: number
   email: string
   role: DashboardRole
+  /** users.token_version when the token was issued */
+  tv: number
 }
 
 declare module '@fastify/jwt' {
@@ -37,9 +37,13 @@ declare module '@fastify/jwt' {
 
 declare module 'fastify' {
   interface FastifyInstance {
-    dashboardAccounts: Map<string, DashboardAccount>
     /** Last authenticated API request per account (in memory; resets on restart). */
     dashboardLastSeen: Map<string, Date>
+    signDashboardToken: (user: DashboardUser) => string
+  }
+  interface FastifyRequest {
+    /** The signed-in account, as currently stored (set for authenticated /api routes). */
+    dashboardUser: DashboardUser
   }
 }
 
@@ -50,25 +54,12 @@ const PUBLIC_ROUTES = new Set(['POST /api/auth/login'])
 /** Calls every signed-in account may make, whatever its role. */
 const SELF_SERVICE_ROUTES = new Set(['POST /api/auth/logout', 'POST /api/activity/page-view'])
 
-export function loadAccounts(raw: string | undefined): Map<string, DashboardAccount> {
-  if (!raw) throw new Error('DASHBOARD_USERS is not set')
-  const parsed = JSON.parse(raw) as DashboardAccount[]
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error('DASHBOARD_USERS must be a non-empty JSON array')
-  }
-  const accounts = new Map<string, DashboardAccount>()
-  for (const a of parsed) {
-    if (!a.email || !a.hash?.startsWith('$2') || !ROLES.includes(a.role)) {
-      throw new Error(`DASHBOARD_USERS has an invalid entry for ${a.email ?? '(no email)'}`)
-    }
-    accounts.set(a.email.trim().toLowerCase(), { ...a, email: a.email.trim().toLowerCase() })
-  }
-  return accounts
-}
+/** Route prefixes only the owner may use. */
+const OWNER_ONLY_PREFIXES = ['/api/activity', '/api/dashboard-users']
 
 function isAllowed(role: DashboardRole, method: string, route: string): boolean {
   if (SELF_SERVICE_ROUTES.has(`${method} ${route}`)) return true
-  if (route.startsWith('/api/activity')) return role === 'owner'
+  if (OWNER_ONLY_PREFIXES.some((p) => route === p || route.startsWith(`${p}/`))) return role === 'owner'
   if (role === 'viewer') {
     if (method !== 'GET' && method !== 'HEAD') return false
     return !route.startsWith('/api/test-accounts')
@@ -82,11 +73,14 @@ export default fp(async (app) => {
     throw new Error('JWT_SECRET must be set and at least 32 characters')
   }
 
-  app.decorate('dashboardAccounts', loadAccounts(process.env.DASHBOARD_USERS))
   app.decorate('dashboardLastSeen', new Map<string, Date>())
-  app.log.info(`Dashboard auth: ${app.dashboardAccounts.size} accounts loaded`)
+  app.decorateRequest('dashboardUser', null as unknown as DashboardUser)
 
   await app.register(jwt, { secret, sign: { expiresIn: TOKEN_TTL } })
+
+  app.decorate('signDashboardToken', (user: DashboardUser) =>
+    app.jwt.sign({ sub: user.id, email: user.email, role: user.role, tv: user.token_version }),
+  )
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
     if (request.method === 'OPTIONS') return
@@ -102,15 +96,23 @@ export default fp(async (app) => {
       return reply.status(401).send({ error: 'Unauthorized' })
     }
 
-    // A token for an account that has since been removed stops working,
-    // and the role always comes from the current account list, not the token.
-    const account = app.dashboardAccounts.get(request.user.email)
-    if (!account) return reply.status(401).send({ error: 'Unauthorized' })
+    // Tokens from before the users table (no sub/tv) are no longer accepted.
+    const { sub, tv } = request.user
+    if (!Number.isInteger(sub) || !Number.isInteger(tv)) {
+      return reply.status(401).send({ error: 'Unauthorized' })
+    }
 
-    if (!isAllowed(account.role, request.method, route)) {
+    const user = await findUserById(app.db, sub)
+    if (!user || !user.is_active || user.token_version !== tv) {
+      return reply.status(401).send({ error: 'Unauthorized' })
+    }
+
+    // The role always comes from the table, never from the token.
+    if (!isAllowed(user.role, request.method, route)) {
       return reply.status(403).send({ error: 'Forbidden' })
     }
 
-    app.dashboardLastSeen.set(account.email, new Date())
+    request.dashboardUser = user
+    app.dashboardLastSeen.set(user.email, new Date())
   })
 })

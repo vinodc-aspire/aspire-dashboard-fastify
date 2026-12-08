@@ -18,7 +18,7 @@ export const activityRoutes: FastifyPluginAsyncTypebox = async (app) => {
       response: { 204: Type.Null() },
     },
   }, async (request, reply) => {
-    const email = request.user.email
+    const email = request.dashboardUser.email
     const prev = lastPageView.get(email)
     const now = Date.now()
     if (!prev || prev.path !== request.body.path || now - prev.at > PAGE_VIEW_DEDUPE_MS) {
@@ -35,7 +35,9 @@ export const activityRoutes: FastifyPluginAsyncTypebox = async (app) => {
       response: {
         200: Type.Array(Type.Object({
           email: Type.String(),
+          name: Type.String(),
           role: Type.String(),
+          active: Type.Boolean(),
           online: Type.Boolean(),
           last_seen: Nullable(Type.String()),
           last_login: Nullable(Type.String()),
@@ -46,7 +48,7 @@ export const activityRoutes: FastifyPluginAsyncTypebox = async (app) => {
       },
     },
   }, async (request) => {
-    return getSummary(app.db, app.dashboardAccounts, app.dashboardLastSeen, request.query.days)
+    return getSummary(app.db, app.dashboardLastSeen, request.query.days)
   })
 
   // GET /api/activity/log — owner only: newest-first events, filterable
@@ -68,6 +70,7 @@ export const activityRoutes: FastifyPluginAsyncTypebox = async (app) => {
             email: Type.String(),
             event: Type.String(),
             path: Nullable(Type.String()),
+            detail: Nullable(Type.String()),
             ip: Nullable(Type.String()),
             user_agent: Nullable(Type.String()),
           })),

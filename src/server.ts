@@ -7,6 +7,7 @@ import rateLimit from "@fastify/rate-limit";
 import authPlugin from "./plugins/auth";
 import { authRoutes } from "./routes/auth.routes";
 import { activityRoutes } from "./routes/activity.routes";
+import { dashboardUsersRoutes } from "./routes/dashboardUsers.routes";
 import { healthRoutes } from "./routes/health.routes";
 import { dashboardRoutes } from "./routes/dashboard.routes";
 import { usersRoutes } from "./routes/users.routes";
@@ -65,6 +66,7 @@ export async function buildServer() {
   app.register(healthRoutes);
   app.register(authRoutes, { prefix: "/api" });
   app.register(activityRoutes, { prefix: "/api" });
+  app.register(dashboardUsersRoutes, { prefix: "/api" });
 
   app.register(dashboardRoutes, { prefix: "/api" });
   app.register(usersRoutes, { prefix: "/api" });

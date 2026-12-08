@@ -1,9 +1,14 @@
 import { sql } from 'drizzle-orm'
 import { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import { FastifyBaseLogger, FastifyRequest } from 'fastify'
-import { DashboardAccount } from '../plugins/auth'
+import { ACTIVITY_TABLE } from './dashboardSchema'
+import { listUsers } from './dashboardUsers.service'
 
-export const ACTIVITY_EVENTS = ['login', 'login_failed', 'logout', 'page_view'] as const
+export const ACTIVITY_EVENTS = [
+  'login', 'login_failed', 'logout', 'page_view',
+  'user_created', 'user_updated', 'user_disabled', 'user_enabled',
+  'password_reset', 'password_changed',
+] as const
 export type ActivityEvent = (typeof ACTIVITY_EVENTS)[number]
 
 /** An account counts as online if it made an API call this recently. */
@@ -20,12 +25,13 @@ export async function recordActivity(
   email: string,
   event: ActivityEvent,
   path: string | null = null,
+  detail: string | null = null,
 ) {
   const userAgent = String(request.headers['user-agent'] ?? '').slice(0, 300) || null
   try {
     await db.execute(sql`
-      INSERT INTO dashboard.activity_log (email, event, path, ip, user_agent)
-      VALUES (${email.slice(0, 200)}, ${event}, ${path ? path.slice(0, 300) : null}, ${request.ip}, ${userAgent})
+      INSERT INTO ${ACTIVITY_TABLE} (email, event, path, detail, ip, user_agent)
+      VALUES (${email.slice(0, 200)}, ${event}, ${path ? path.slice(0, 300) : null}, ${detail ? detail.slice(0, 500) : null}, ${request.ip}, ${userAgent})
     `)
   } catch (err) {
     log.error({ err, email, event }, 'could not record dashboard activity')
@@ -34,7 +40,9 @@ export async function recordActivity(
 
 export interface AccountSummary {
   email: string
+  name: string
   role: string
+  active: boolean
   online: boolean
   last_seen: string | null
   last_login: string | null
@@ -43,31 +51,32 @@ export interface AccountSummary {
   page_views: number
 }
 
-/** One row per configured account, with counts over the last `days` days. */
+/** One row per dashboard account, with counts over the last `days` days. */
 export async function getSummary(
   db: NodePgDatabase,
-  accounts: Map<string, DashboardAccount>,
   lastSeenInMemory: Map<string, Date>,
   days: number,
 ): Promise<AccountSummary[]> {
   const result = await db.execute(sql`
     SELECT email,
-           max(at) FILTER (WHERE event <> 'login_failed')             AS last_event,
+           max(at) FILTER (WHERE event IN ('login', 'logout', 'page_view')) AS last_event,
            max(at) FILTER (WHERE event = 'login')                     AS last_login,
            max(at) FILTER (WHERE event = 'logout')                    AS last_logout,
            count(*) FILTER (WHERE event = 'login'        AND at >= now() - make_interval(days => ${days})) AS logins,
            count(*) FILTER (WHERE event = 'login_failed' AND at >= now() - make_interval(days => ${days})) AS failed_logins,
            count(*) FILTER (WHERE event = 'page_view'    AND at >= now() - make_interval(days => ${days})) AS page_views
-    FROM dashboard.activity_log
-    WHERE event <> 'login_failed' OR at >= now() - make_interval(days => ${days})
+    FROM ${ACTIVITY_TABLE}
+    WHERE event IN ('login', 'logout', 'page_view')
+       OR (event = 'login_failed' AND at >= now() - make_interval(days => ${days}))
     GROUP BY email
   `)
   const byEmail = new Map(
     (result.rows as Record<string, unknown>[]).map((r) => [String(r.email), r]),
   )
 
+  const accounts = await listUsers(db)
   const onlineSince = Date.now() - ONLINE_WINDOW_MINUTES * 60_000
-  return [...accounts.values()].map((a) => {
+  return accounts.map((a) => {
     const row = byEmail.get(a.email)
     const dbLast = row?.last_event ? new Date(String(row.last_event)) : null
     const memLast = lastSeenInMemory.get(a.email) ?? null
@@ -78,8 +87,10 @@ export async function getSummary(
     const loggedOutSince = lastLogout !== null && lastSeen !== null && lastLogout.getTime() >= lastSeen.getTime() - 1000
     return {
       email: a.email,
+      name: a.name,
       role: a.role,
-      online: lastSeen !== null && lastSeen.getTime() >= onlineSince && !loggedOutSince,
+      active: a.is_active,
+      online: a.is_active && lastSeen !== null && lastSeen.getTime() >= onlineSince && !loggedOutSince,
       last_seen: lastSeen?.toISOString() ?? null,
       last_login: row?.last_login ? new Date(String(row.last_login)).toISOString() : null,
       logins: Number(row?.logins ?? 0),
@@ -106,13 +117,13 @@ export async function getLog(db: NodePgDatabase, f: ActivityFilters) {
   `
   const [rows, total] = await Promise.all([
     db.execute(sql`
-      SELECT id, at, email, event, path, ip, user_agent
-      FROM dashboard.activity_log
+      SELECT id, at, email, event, path, detail, ip, user_agent
+      FROM ${ACTIVITY_TABLE}
       ${where}
       ORDER BY at DESC, id DESC
       LIMIT ${f.limit} OFFSET ${f.offset}
     `),
-    db.execute(sql`SELECT count(*)::int AS n FROM dashboard.activity_log ${where}`),
+    db.execute(sql`SELECT count(*)::int AS n FROM ${ACTIVITY_TABLE} ${where}`),
   ])
   return {
     total: Number((total.rows[0] as { n: number }).n),
@@ -122,6 +133,7 @@ export async function getLog(db: NodePgDatabase, f: ActivityFilters) {
       email: String(r.email),
       event: String(r.event),
       path: (r.path as string | null) ?? null,
+      detail: (r.detail as string | null) ?? null,
       ip: (r.ip as string | null) ?? null,
       user_agent: (r.user_agent as string | null) ?? null,
     })),
